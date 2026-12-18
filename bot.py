@@ -1,5 +1,4 @@
 import asyncio
-import json
 from contextlib import aclosing
 
 from aiogram import Dispatcher, F
@@ -21,11 +20,47 @@ MENU = ReplyKeyboardMarkup(
 )
 HELP = """Введите нишу и город через | или используйте меню.
 /list 0 — список, число задаёт сдвиг
-/lead 5 — карточка и диалог
+/lead 5 — краткая карточка
 /allow 5 @username источник согласия — разрешить контакт
 /stop 5 — отключить сообщения
 /cancel — остановить поиск
 Не выдавайте разрешение без согласия на Telegram и обработку переписки. После запуска отправка на паузе."""
+
+
+def approval_address(d):
+    if d.get("tg_username"):
+        return "@" + d["tg_username"]
+    return mobile(d.get("phone")) if c.PHONE else None
+
+
+def lead_card(d):
+    def field(key, limit=100):
+        value = d.get(key)
+        text = " ".join(str(value).split()) if value is not None else ""
+        return (text[: limit - 1] + "…" if len(text) > limit else text) or "—"
+
+    address = approval_address(d)
+    if d["status"] != "new" or d.get("hold"):
+        action = "Одобрение недоступно"
+    elif d.get("consent"):
+        action = "Уже одобрено"
+    elif address:
+        action = f"/allow {d['id']} {address} <источник согласия>"
+    else:
+        action = "Нет доступного контакта для одобрения"
+    tg = "@" + d["tg_username"] if d.get("tg_username") else "—"
+    return "\n".join(
+        [
+            f"#{d['id']} · {field('name')} · {field('category')} · {field('city')}",
+            f"Рейтинг {field('rating')} (отзывов {field('reviews_count')})",
+            f"Сайт · {field('website_url', 160)}",
+            f"Соцсети · {field('socials', 200)}",
+            f"Телефон · {field('phone')} · TG {tg}",
+            f"Потребность · {field('pain_summary', 400)}",
+            f"Первое сообщение · {field('first_message', 600)}",
+            f"Статус · {d['status']} · {action}",
+        ]
+    )
 
 
 class Panel:
@@ -41,16 +76,21 @@ class Panel:
     async def notify(self, text):
         await self.bot.send_message(c.ADMIN, text, disable_web_page_preview=True)
 
-    async def report(self, i, title="Карточка"):
+    async def report(self, i, title=None):
         d = await self.db.one("SELECT * FROM leads WHERE id=?", i)
         if not d:
             return await self.notify("ID не найден")
-        text = f"{title} #{i} · {d['name']}\n{d['pain_summary']}\n"
-        text += json.dumps(d, ensure_ascii=False, indent=1)
-        for msg in await self.db.history(i):
-            text += f"\n{msg['timestamp']} {msg['role']} · {msg['text']}"
-        for n in range(0, len(text), 3000):
-            await self.notify(text[n : n + 3000])
+        card = lead_card(d)
+        if not title:
+            return await self.notify(card)
+        # Hot lead alerts retain the conversation for handoff.
+        await self.notify(f"{title}\n{card}")
+        history = "\n".join(
+            f"{msg['timestamp']} {msg['role']} · {msg['text']}"
+            for msg in await self.db.history(i)
+        )
+        for n in range(0, len(history), 3000):
+            await self.notify(history[n : n + 3000])
 
     async def run_search(self, niche, city):
         stats = {"errors": 0}
@@ -173,13 +213,7 @@ class Panel:
                     return await m.answer(
                         "Проверьте статус, ID и источник согласия.\n" + HELP
                     )
-                address = (
-                    "@" + d["tg_username"]
-                    if d["tg_username"]
-                    else mobile(d["phone"])
-                    if c.PHONE
-                    else None
-                )
+                address = approval_address(d)
                 if address != parts[2].lower():
                     return await m.answer(
                         "Нужен точный контакт из карточки. Проверка телефонов требует PHONE_LIMIT."

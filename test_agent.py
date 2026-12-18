@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -175,8 +176,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             async def fixture(route):
                 await route.fulfill(
                     status=200,
-                    content_type="text/html",
-                    body='<meta name="viewport" content="width=device-width"><title>Demo</title><div style="width:700px">Info</div>',
+                    content_type="text/html; charset=utf-8",
+                    body='<meta name="viewport" content="width=device-width"><title>Demo</title><div style="width:700px">100 ₽</div><form></form>',
                 )
 
             with (
@@ -185,6 +186,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             ):
                 result = await parser.audit(browser, "https://demo.invalid/")
             self.assertTrue(result["overflow"])
+            self.assertTrue(result["has_form"])
+            self.assertTrue(result["has_prices"])
             self.assertEqual(result["status"], 200)
             self.assertEqual(result["title"], "Demo")
             self.assertEqual(result["viewport"], "width=device-width")
@@ -222,3 +225,135 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                             await panel.dp.feed_update(bot, update)
                             api.assert_not_awaited()
                             self.assertTrue(self.worker.enabled)
+
+    async def test_modern_site_rejected_before_llm(self):
+        with patch.object(ai, "ask", AsyncMock()) as ask:
+            for text in (
+                "Наши услуги",
+                "Контакты",
+                "Онлайн-запись",
+                "Сайт в разработке. Цены от 200 ₽",
+            ):
+                audit = dict(
+                    status=200, viewport="width=device-width", overflow=False, text=text
+                )
+                result = await ai.analyze_lead_pain(
+                    dict(
+                        self.data,
+                        website_url="https://example.org",
+                        audit=json.dumps(audit),
+                        reviews_text="Клиенты жалуются",
+                    )
+                )
+                self.assertEqual(
+                    result,
+                    {
+                        "is_target": False,
+                        "reason": "У компании уже есть современный рабочий сайт",
+                    },
+                )
+            ask.assert_not_awaited()
+
+    async def test_inconclusive_checks_do_not_qualify(self):
+        with patch.object(ai, "ask", AsyncMock()) as ask:
+            for audit in (
+                None,
+                "invalid",
+                {"state": "тайм-аут"},
+                {"status": 403},
+                {"status": 429},
+                {"status": 200},
+                {
+                    "status": 200,
+                    "viewport": "width=device-width",
+                    "overflow": False,
+                    "text": "Сайт в разработке",
+                    "has_form": True,
+                },
+            ):
+                result = await ai.analyze_lead_pain(
+                    dict(self.data, website_url="https://example.org", audit=audit)
+                )
+                self.assertFalse(result["is_target"])
+            ask.assert_not_awaited()
+
+    async def test_target_signals_and_tone(self):
+        response = ai.Target(
+            is_target=True,
+            pain_summary="Нет отдельной формы заявки",
+            first_message="В отзывах клиенты жалуются, что вы теряете заявки.",
+        )
+
+        async def model(*args):
+            return response.model_copy()
+
+        with patch.object(ai, "ask", AsyncMock(side_effect=model)) as ask:
+            for url, audit in [
+                ("", None),
+                ("https://vk.com/demo", None),
+                ("https://t.me/demo", None),
+                ("https://wa.me/123", None),
+                ("https://www.instagram.com/demo", None),
+                ("https://example.org", {"status": 503}),
+                ("https://example.org", {"unreachable": True}),
+                ("https://example.org", {"status": 200, "viewport": ""}),
+                ("https://example.org", {"status": 200, "overflow": True}),
+                (
+                    "https://example.org",
+                    {
+                        "status": 200,
+                        "viewport": "width=device-width",
+                        "overflow": False,
+                        "text": "Домен продаётся",
+                    },
+                ),
+            ]:
+                result = await ai.analyze_lead_pain(
+                    dict(self.data, website_url=url, audit=audit)
+                )
+                self.assertTrue(result["is_target"])
+                self.assertNotIn("жалуются", result["first_message"])
+                self.assertIn("бесплатно", result["first_message"])
+                self.assertIn("Запрещены упрёки", ask.await_args.args[0])
+
+    async def test_lead_card_and_alert(self):
+        from bot import Panel
+
+        panel = Panel(Mock(), self.db)
+        panel.notify = AsyncMock()
+        await self.db.run(
+            """UPDATE leads SET category='Сервис',city='Казань',rating=4.9,reviews_count=25,
+                phone='+79000000000',website_url='https://example.org',socials=?,
+                reviews_text='SECRET_REVIEW',audit='SECRET_AUDIT',pain_summary=?""",
+            "https://vk.com/demo\nhttps://t.me/demo_user",
+            "Нет\nзаписи",
+        )
+        await self.db.run(
+            "INSERT INTO messages(lead_id,role,text) VALUES(1,'user','SECRET_HISTORY')"
+        )
+        await panel.handle(Obj(text="/lead 1"))
+        panel.notify.assert_awaited_once()
+        card = panel.notify.await_args.args[0]
+        self.assertEqual(len(card.splitlines()), 8)
+        for token in (
+            "#1",
+            "Мастер",
+            "Сервис",
+            "Казань",
+            "4.9",
+            "25",
+            "+79000000000",
+            "https://example.org",
+            "https://vk.com/demo",
+            "Нет записи",
+            "Показать прототип?",
+            "new",
+            "/allow 1 @demo_user",
+        ):
+            self.assertIn(token, card)
+        self.assertNotIn("SECRET", card)
+        await self.db.run("UPDATE leads SET status='hot_lead'")
+        panel.notify.reset_mock()
+        await panel.report(1, "🔥 Есть согласие на прототип")
+        self.assertNotIn("/allow", panel.notify.await_args_list[0].args[0])
+        self.assertIn("SECRET_HISTORY", panel.notify.await_args.args[0])

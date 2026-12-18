@@ -153,12 +153,19 @@ async def audit(browser, url):
         info = await page.evaluate("""() => ({
           title: document.title.slice(0,200),
           viewport: document.querySelector('meta[name=viewport]')?.content || '',
+          has_form: !!document.querySelector('form, input[type=tel], input[type=email]'),
+          has_prices: /₽|руб|прайс|стоимость|цены/i.test(document.body?.innerText || ''),
           width: document.documentElement.scrollWidth,
           overflow: document.documentElement.scrollWidth > 398,
           text: (document.body?.innerText || '').slice(0,3000)
         })""")
         return {"status": r.status if r else None, **info}
-    except Error:
+    except Error as exc:
+        if any(
+            code in str(exc)
+            for code in ("ERR_NAME_NOT_RESOLVED", "ERR_CONNECTION_REFUSED")
+        ):
+            return {"unreachable": True}
         return {"state": "Проверка не удалась. Состояние неизвестно"}
     finally:
         await ctx.close()

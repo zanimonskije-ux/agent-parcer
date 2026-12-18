@@ -1,6 +1,7 @@
 import json
 import re
 from typing import Literal
+from urllib.parse import urlsplit
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field, TypeAdapter
@@ -61,31 +62,116 @@ async def ask(prompt, data, schema):
     return TypeAdapter(schema).validate_json(result.choices[0].message.content or "")
 
 
+MODERN = "У компании уже есть современный рабочий сайт"
+UNKNOWN = "Недостаточно данных о состоянии сайта"
+SOCIAL_HOSTS = (
+    "vk.com",
+    "vk.ru",
+    "vk.cc",
+    "t.me",
+    "telegram.me",
+    "wa.me",
+    "whatsapp.com",
+    "instagram.com",
+    "ok.ru",
+    "max.ru",
+)
+
+
+def site_filter(lead):
+    """Return a verified candidate signal or a final rejection before calling the model."""
+    url = (lead.get("website_url") or "").strip()
+    if not url:
+        if lead.get("socials") or lead.get("tg_username"):
+            return (
+                "В карточке есть соцсети или мессенджеры без ссылки на отдельный сайт"
+            )
+        return "Ссылка на отдельный сайт в карточке не найдена"
+    try:
+        host = urlsplit(url if "://" in url else "//" + url).hostname
+        if not host:
+            return Skip(is_target=False, reason=UNKNOWN)
+        if any(host == h or host.endswith("." + h) for h in SOCIAL_HOSTS):
+            return "Вместо сайта указана соцсеть или мессенджер"
+        audit = lead.get("audit")
+        if isinstance(audit, str):
+            audit = json.loads(audit)
+    except ValueError:
+        return Skip(is_target=False, reason=UNKNOWN)
+    if not isinstance(audit, dict):
+        return Skip(is_target=False, reason=UNKNOWN)
+    if audit.get("unreachable") is True:
+        return "При проверке соединиться с сайтом не удалось"
+    status = audit.get("status")
+    if status in (404, 410) or isinstance(status, int) and 500 <= status < 600:
+        return f"При проверке сайт вернул HTTP {status}"
+    if not isinstance(status, int) or not 200 <= status < 300:
+        return Skip(is_target=False, reason=UNKNOWN)
+    if audit.get("overflow") is True:
+        return "Страница шире мобильного экрана 390 px"
+    viewport = audit.get("viewport")
+    if "viewport" in audit and not str(viewport or "").strip():
+        return "На странице нет настройки viewport для мобильных устройств"
+    if not viewport or audit.get("overflow") is not False:
+        return Skip(is_target=False, reason=UNKNOWN)
+    text = f"{audit.get('title') or ''} {audit.get('text') or ''}".strip()
+    useful = re.search(
+        r"услуг|контакт|запис[ьа]|запиш|заявк|заказ|позвон|телефон|адрес|прайс|цен[ауы]|стоимость|"
+        r"руб\b|₽|\+?\d[\d ()-]{8,}\d|@|booking|services|contact",
+        text,
+        re.I,
+    )
+    if useful or audit.get("has_form") or audit.get("has_prices"):
+        return Skip(is_target=False, reason=MODERN)
+    if re.search(
+        r"домен (?:продаётся|продается|припаркован)|сайт (?:заброшен|не обновляется|"
+        r"в разработке|находится в разработке)|срок регистрации домена ист[её]к|"
+        r"under construction|domain for sale",
+        text,
+        re.I,
+    ):
+        return "Видна заглушка без признаков формы заявки и цен"
+    # A short extract alone cannot prove that a working page is abandoned.
+    return Skip(is_target=False, reason=MODERN if text else UNKNOWN)
+
+
 async def analyze_lead_pain(lead_data):
+    signal = site_filter(lead_data)
+    if isinstance(signal, Skip):
+        return signal.model_dump()
     data = {
         k: lead_data.get(k)
         for k in ("name", "category", "city", "rating", "reviews_count")
     }
-    data.update(
-        reviews=redact(lead_data.get("reviews_text") or "")[:6500],
-        site=redact(lead_data.get("audit") or ""),
-        social=bool(lead_data.get("socials")),
-    )
+    data.update(reviews=redact(lead_data.get("reviews_text") or "")[:6500], site=signal)
     result = await ask(
         """
-Оцени потребность малого бизнеса в сайте. Для современного удобного сайта,
-сети, агрегатора или недостатка доказательств верни {"is_target":false,"reason":"..."}.
-Тайм-аут, 403, 429 или отсутствие ссылки в выдаче не доказывают поломку или отсутствие сайта.
-Для подтверждённого дефекта, только соцсетей или отсутствия ссылки при конкретной
-проблеме клиентов верни {"is_target":true,"pain_summary":"...","first_message":"..."}.
-Выдели одну проверяемую боль, например число упоминаний трудностей записи
-среди прочитанных отзывов либо ширину страницы при экране 390 px.
-Не выдумывай потери. Сообщение от помощника веб-разработчика, 3–4 коротких
-предложения без штампов. Назови компанию, наблюдение и предложи бесплатно собрать
-демо-прототип главной страницы. Не цитируй персональные данные.""",
+Оцени потребность малого бизнеса в сайте. Для сети, агрегатора или недостатка
+доказательств верни {"is_target":false,"reason":"..."}. Единственное основание
+для отбора — указанный сигнал site. Отзывы сами по себе не основание для отбора.
+Если предложение уместно, верни {"is_target":true,"pain_summary":"...","first_message":"..."}.
+В pain_summary укажи одну проверяемую трудность. Отзывы используй только для внутреннего анализа.
+В first_message напиши 3–4 коротких уважительных предложения от помощника веб-разработчика.
+Назови компанию и предложи конкретную пользу для её ниши, например удобную запись или
+расчёт стоимости, чтобы посетителям было проще оставить заявку. Предложи бесплатно
+собрать демо-прототип главной страницы. Запрещены упрёки, критика владельца, пересказ
+или цитирование негативных отзывов, запугивание потерей клиентов и гарантии роста.
+Не утверждай, что сайта нет, лишь потому что его нет в карточке. Не цитируй персональные данные.""",
         data,
         Target | Skip,
     )
+    if isinstance(result, Target) and re.search(
+        r"жалоб|жалу[юе]|негатив|недоволь|плох\w* отзыв|по отзывам|в отзывах|"
+        r"теряете|упускаете|уходят к конкурентам|вы виноваты|вы не умеете",
+        result.first_message,
+        re.I,
+    ):
+        name = " ".join((lead_data.get("name") or "").split())[:100]
+        result.first_message = (
+            f"Здравствуйте! Для «{name}» предлагаю показать услуги и добавить удобную форму заявки. "
+            "Так посетителям будет проще связаться с вами с телефона. "
+            "Можно бесплатно собрать для вас демо-прототип главной страницы?"
+        )
     return result.model_dump()
 
 
